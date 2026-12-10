@@ -1066,7 +1066,7 @@ class PositionalEmbedding(base_layer.BaseLayer):
     # Force usage of `np` rather than `jnp` to compute static values at trace
     # time.
     signal = jnp.pad(
-        signal, [[0, 0], [0, 0], [0, np.mod(self.embedding_dims, 2)]]
+        signal, [[0, 0], [0, 0], [0, np.mod(self.embedding_dims, 2)]]  # pyrefly: ignore[bad-argument-type]
     )
     return signal
 
