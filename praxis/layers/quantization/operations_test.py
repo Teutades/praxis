@@ -15,6 +15,7 @@
 
 """Tests for quantized operations."""
 
+import dataclasses
 from typing import Sequence
 
 from absl.testing import absltest
@@ -659,8 +660,8 @@ def _generate_einsum_eqn() -> Sequence[dict[str, str]]:
 
 
 class AqtEinsum(base_layer.BaseLayer):
-  lhs_prec = None
-  rhs_prec: int = 8
+  lhs_prec: int | None = None
+  rhs_prec: int | None = 8
   add_scale_eps: bool = False
   use_symmetric: bool = True
 
@@ -671,6 +672,7 @@ class AqtEinsum(base_layer.BaseLayer):
             quantizer.TensorQuantizer,
             name='lhs_quantizer',
             precision=self.lhs_prec,
+            add_scale_eps=self.add_scale_eps,
         ),
     )
     self.create_child(
@@ -682,6 +684,15 @@ class AqtEinsum(base_layer.BaseLayer):
             add_scale_eps=self.add_scale_eps,
             use_symmetric=self.use_symmetric,
         ),
+    )
+
+  def run(self, eqn, lhs, rhs):
+    return operations.aqt_einsum(
+        eqn,
+        lhs,
+        rhs,
+        lhs_quantizer=self.lhs_quantizer,
+        rhs_quantizer=self.rhs_quantizer,
     )
 
   def __call__(self):
@@ -773,6 +784,524 @@ class AqtEinsumTest(test_utils.TestCase):
         'bsc,scz->bsz', lhs, rhs, scale_eqn='bsz,sz->bz', zp_eqn=zp_eqn
     )
     self.assertAllClose(expected, actual, rtol=0.01, atol=0.01)
+
+  def _run_aqt_einsum(
+      self, eqn, lhs, rhs, *, lhs_prec, rhs_prec, use_symmetric=True
+  ):
+    p = pax_fiddle.Config(
+        AqtEinsum,
+        name=f'aqt_{lhs_prec}_{rhs_prec}',
+        lhs_prec=lhs_prec,
+        rhs_prec=rhs_prec,
+        add_scale_eps=False,
+        use_symmetric=use_symmetric,
+    )
+    mod = base_layer.instantiate(p)
+    state = mod.init(jax.random.PRNGKey(0), eqn, lhs, rhs, method=mod.run)
+    out, state = mod.apply(
+        state, eqn, lhs, rhs, method=mod.run, mutable=['non_trainable']
+    )
+    return mod, state, out
+
+  @parameterized.product(
+      lhs_dtype=[jnp.float32, jnp.bfloat16, jnp.float16],
+      rhs_dtype=[jnp.float32, jnp.bfloat16, jnp.float16],
+  )
+  def test_aqt_einsum_int16_preserves_precision_and_result_dtype(
+      self, lhs_dtype, rhs_dtype
+  ):
+    # Cancelling near-bound values expose bfloat16 ULP=128 collapse and
+    # float16 int16*int8 overflow (~65504 max) if FP32 promotion is absent.
+    lhs = jnp.array(
+        [[100.0, -99.0, 1.0, -1.0], [-99.0, 100.0, 2.0, -2.0]],
+        dtype=lhs_dtype,
+    )
+    rhs = jnp.array(
+        [[1.0, 0.5], [1.0, 0.5], [1.0, 0.0], [1.0, 0.0]], dtype=rhs_dtype
+    )
+    eqn = 'xy,yz->xz'
+    expected_dtype = jnp.result_type(lhs_dtype, rhs_dtype)
+    expected = jnp.einsum(
+        eqn, lhs.astype(jnp.float32), rhs.astype(jnp.float32)
+    ).astype(expected_dtype)
+
+    mod16, state16, out16 = self._run_aqt_einsum(
+        eqn, lhs, rhs, lhs_prec=16, rhs_prec=8
+    )
+    _, _, out8 = self._run_aqt_einsum(eqn, lhs, rhs, lhs_prec=8, rhs_prec=8)
+    self.assertEqual(
+        (out16.dtype, out8.dtype), (expected_dtype, expected_dtype)
+    )
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out16))))
+    self.assertAllClose(out16, expected, rtol=5e-3, atol=5e-3)
+    self.assertLess(
+        float(jnp.max(jnp.abs(out16 - expected))),
+        float(jnp.max(jnp.abs(out8 - expected))) * 0.05,
+    )
+
+    grad_fn = jax.grad(
+        lambda l, r: jnp.sum(mod16.apply(state16, eqn, l, r, method=mod16.run)),
+        argnums=(0, 1),
+    )
+    g_lhs, g_rhs = grad_fn(lhs, rhs)
+    ref_g_lhs, ref_g_rhs = grad_fn(
+        lhs.astype(jnp.float32), rhs.astype(jnp.float32)
+    )
+    for g, ref_g in ((g_lhs, ref_g_lhs), (g_rhs, ref_g_rhs)):
+      self.assertTrue(bool(jnp.all(jnp.isfinite(g))))
+      self.assertGreater(float(jnp.max(jnp.abs(g))), 0.0)
+      self.assertAllClose(g.astype(jnp.float32), ref_g, rtol=5e-3, atol=5e-3)
+
+  @parameterized.parameters(jnp.bfloat16, jnp.float16)
+  def test_aqt_einsum_rhs_int16_preserves_precision(self, dtype):
+    lhs = jnp.array([[1.0, 1.0, 1.0, 1.0], [0.5, 0.5, 0.0, 0.0]], dtype=dtype)
+    rhs = jnp.array(
+        [[100.0, -99.0], [-99.0, 100.0], [1.0, 2.0], [-1.0, -2.0]],
+        dtype=dtype,
+    )
+    eqn = 'xy,yz->xz'
+    expected = jnp.array([[1.0, 1.0], [0.5, 0.5]], dtype=dtype)
+    _, _, out16 = self._run_aqt_einsum(eqn, lhs, rhs, lhs_prec=8, rhs_prec=16)
+    _, _, out8 = self._run_aqt_einsum(eqn, lhs, rhs, lhs_prec=8, rhs_prec=8)
+    self.assertEqual(out16.dtype, dtype)
+    self.assertTrue(bool(jnp.all(jnp.isfinite(out16))))
+    self.assertAllClose(out16, expected, rtol=5e-3, atol=5e-3)
+    self.assertLess(
+        float(jnp.max(jnp.abs(out16 - expected))),
+        float(jnp.max(jnp.abs(out8 - expected))) * 0.05,
+    )
+
+  @parameterized.named_parameters(
+      (
+          'lhs_int16_fp32',
+          16,
+          8,
+          True,
+          jnp.float32,
+          True,
+          ((jnp.float32, jnp.float32),) * 2,
+      ),
+      (
+          'lhs_int16_bf16',
+          16,
+          8,
+          True,
+          jnp.bfloat16,
+          True,
+          ((jnp.float32, jnp.bfloat16),) * 2,
+      ),
+      (
+          'rhs_int16_fp32',
+          8,
+          16,
+          True,
+          jnp.float32,
+          True,
+          ((jnp.float32, jnp.float32),) * 2,
+      ),
+      (
+          'rhs_int16_fp32_asym',
+          None,
+          16,
+          False,
+          jnp.float32,
+          True,
+          ((jnp.float32, jnp.float32),) * 3,
+      ),
+      (
+          'rhs_int16_bf16_asym',
+          None,
+          16,
+          False,
+          jnp.bfloat16,
+          True,
+          (
+              (jnp.bfloat16, jnp.float32),
+              (jnp.bfloat16, jnp.float32),
+              (jnp.float32, jnp.float32),
+          ),
+      ),
+      (
+          'int8_default_fp32',
+          8,
+          8,
+          True,
+          jnp.float32,
+          False,
+          ((jnp.float32, jnp.float32),) * 2,
+      ),
+      (
+          'int8_default_bf16',
+          8,
+          8,
+          True,
+          jnp.bfloat16,
+          False,
+          ((jnp.bfloat16, jnp.bfloat16),) * 2,
+      ),
+      (
+          'int8_default_fp16',
+          8,
+          8,
+          True,
+          jnp.float16,
+          False,
+          ((jnp.float16, jnp.float16),) * 2,
+      ),
+  )
+  def test_aqt_einsum_high_precision_lowering(
+      self,
+      lhs_prec,
+      rhs_prec,
+      use_symmetric,
+      dtype,
+      expect_highest,
+      expected_dot_dtypes,
+  ):
+    eqn = 'xy,yz->xz'
+    lhs = jnp.ones((2, 4), dtype=dtype)
+    rhs = jnp.array(
+        [[1.0, 2.0], [3.0, 4.0], [-1.0, 0.5], [0.5, -2.0]], dtype=dtype
+    )
+    mod, state, _ = self._run_aqt_einsum(
+        eqn,
+        lhs,
+        rhs,
+        lhs_prec=lhs_prec,
+        rhs_prec=rhs_prec,
+        use_symmetric=use_symmetric,
+    )
+    closed_jaxpr = jax.make_jaxpr(
+        lambda l, r: mod.apply(state, eqn, l, r, method=mod.run)
+    )(lhs, rhs)
+    dot_eqns = [
+        eq
+        for eq in closed_jaxpr.jaxpr.eqns
+        if eq.primitive.name == 'dot_general'
+    ]
+    self.assertLen(dot_eqns, len(expected_dot_dtypes))
+    expected_prec = (
+        (jax.lax.Precision.HIGHEST, jax.lax.Precision.HIGHEST)
+        if expect_highest
+        else None
+    )
+    actual_dot_dtypes = []
+    for eq in dot_eqns:
+      self.assertEqual(eq.params['precision'], expected_prec)
+      invar_dtypes = []
+      for invar in eq.invars:
+        assert isinstance(invar.aval, jax.core.ShapedArray)
+        invar_dtypes.append(invar.aval.dtype)
+      actual_dot_dtypes.append(tuple(invar_dtypes))
+    self.assertEqual(tuple(actual_dot_dtypes), expected_dot_dtypes)
+
+
+class ActQuantizationStatsConfigTest(test_utils.TestCase):
+
+  def test_defaults_and_act_quantization_params_field(self):
+    # Omitting all bound strategies must fail loudly (no silent PTQ default).
+    with self.assertRaisesRegex(
+        ValueError, 'Exactly one bound strategy must be configured'
+    ):
+      quantization_hparams.ActQuantizationStatsConfig()
+
+    ema_cfg = quantization_hparams.ActQuantizationStatsConfig(ema_coeff=0.01)
+    self.assertEqual(ema_cfg.initial_bound, 1.0)
+    self.assertEqual(ema_cfg.ema_coeff, 0.01)
+    self.assertFalse(ema_cfg.use_cumulative_moving_average)
+    self.assertEqual(ema_cfg.ema_update_interval, 1)
+    self.assertIsNone(ema_cfg.fixed_bound)
+    self.assertEqual(ema_cfg.mask_stats_threshold, 0.0)
+    self.assertEqual(ema_cfg.start_step, 0)
+    self.assertEqual(ema_cfg.scale_epsilon, 1e-8)
+    self.assertFalse(ema_cfg.only_update_if_greater)
+
+    cma_cfg = quantization_hparams.ActQuantizationStatsConfig(
+        use_cumulative_moving_average=True
+    )
+    self.assertIsNone(cma_cfg.ema_coeff)
+    self.assertTrue(cma_cfg.use_cumulative_moving_average)
+    self.assertIsNone(cma_cfg.fixed_bound)
+
+    fixed_cfg = quantization_hparams.ActQuantizationStatsConfig(fixed_bound=2.5)
+    self.assertIsNone(fixed_cfg.ema_coeff)
+    self.assertFalse(fixed_cfg.use_cumulative_moving_average)
+    self.assertEqual(fixed_cfg.fixed_bound, 2.5)
+
+    default_params = quantization_hparams.ActQuantizationParams()
+    self.assertIsNone(default_params.stats_config)
+    fields_by_name = {
+        f.name: f
+        for f in dataclasses.fields(quantization_hparams.ActQuantizationParams)
+    }
+    self.assertIn('stats_config', fields_by_name)
+    self.assertIsNone(fields_by_name['stats_config'].default)
+
+    custom_cfg = quantization_hparams.ActQuantizationStatsConfig(
+        initial_bound=2.0,
+        ema_coeff=0.1,
+        ema_update_interval=4,
+        mask_stats_threshold=0.05,
+        start_step=10,
+        scale_epsilon=1e-6,
+        only_update_if_greater=True,
+    )
+    params_with_stats = quantization_hparams.ActQuantizationParams(
+        precision=16,
+        per_channel=False,
+        stats_config=custom_cfg,
+    )
+    self.assertEqual(params_with_stats.stats_config, custom_cfg)
+
+  def test_ema_coeff_and_averaging_mode_validation(self):
+    self.assertEqual(
+        quantization_hparams.ActQuantizationStatsConfig(
+            ema_coeff=0.01
+        ).ema_coeff,
+        0.01,
+    )
+    self.assertEqual(
+        quantization_hparams.ActQuantizationStatsConfig(
+            ema_coeff=1.0
+        ).ema_coeff,
+        1.0,
+    )
+    self.assertTrue(
+        quantization_hparams.ActQuantizationStatsConfig(
+            use_cumulative_moving_average=True
+        ).use_cumulative_moving_average
+    )
+    for bad in (
+        0.0,
+        -0.1,
+        1.1,
+        True,
+        False,
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+        '0.5',
+    ):
+      with self.subTest(ema_coeff=bad):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'Invalid ema_coeff=.*expected finite float in \(0\.0, 1\.0\]\.',
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(ema_coeff=bad)  # pyrefly: ignore[bad-argument-type]
+
+    with self.assertRaisesRegex(
+        ValueError, 'Exactly one bound strategy must be configured'
+    ):
+      quantization_hparams.ActQuantizationStatsConfig(initial_bound=2.0)
+
+    with self.assertRaisesRegex(
+        ValueError,
+        'ema_coeff cannot be combined with use_cumulative_moving_average=True',
+    ):
+      quantization_hparams.ActQuantizationStatsConfig(
+          ema_coeff=0.1, use_cumulative_moving_average=True
+      )
+
+    for bad_cma in (1, 0, 'true', None):
+      with self.subTest(use_cumulative_moving_average=bad_cma):
+        with self.assertRaisesRegex(
+            ValueError, 'use_cumulative_moving_average must be bool'
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              use_cumulative_moving_average=bad_cma  # pyrefly: ignore[bad-argument-type]
+          )
+
+  def test_int_step_and_interval_validation(self):
+    valid = quantization_hparams.ActQuantizationStatsConfig(
+        ema_coeff=0.1, ema_update_interval=2, start_step=3
+    )
+    self.assertEqual((valid.ema_update_interval, valid.start_step), (2, 3))
+    for bad_interval in (0, -1, True, False, 1.5, '1'):
+      with self.subTest(ema_update_interval=bad_interval):
+        with self.assertRaisesRegex(
+            ValueError, 'ema_update_interval must be an int >= 1'
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              ema_coeff=0.1,
+              ema_update_interval=bad_interval,  # pyrefly: ignore[bad-argument-type]
+          )
+    for bad_start_step in (-1, True, False, 1.0, '0'):
+      with self.subTest(start_step=bad_start_step):
+        with self.assertRaisesRegex(
+            ValueError, 'start_step must be an int >= 0'
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              ema_coeff=0.1,
+              start_step=bad_start_step,  # pyrefly: ignore[bad-argument-type]
+          )
+
+  def test_bound_and_fixed_bound_validation(self):
+    valid_fixed = quantization_hparams.ActQuantizationStatsConfig(
+        fixed_bound=2.5, start_step=0
+    )
+    self.assertEqual(valid_fixed.fixed_bound, 2.5)
+    valid_init = quantization_hparams.ActQuantizationStatsConfig(
+        initial_bound=0.5, ema_coeff=0.1
+    )
+    self.assertEqual(valid_init.initial_bound, 0.5)
+
+    for bad_bound in (
+        0.0,
+        -1.0,
+        True,
+        False,
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+        '1.0',
+    ):
+      with self.subTest(fixed_bound=bad_bound):
+        with self.assertRaisesRegex(
+            ValueError, r'Invalid fixed_bound=.*expected finite float > 0\.0\.'
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              fixed_bound=bad_bound  # pyrefly: ignore[bad-argument-type]
+          )
+      with self.subTest(initial_bound=bad_bound):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'Invalid initial_bound=.*expected finite float > 0\.0\.',
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              initial_bound=bad_bound,  # pyrefly: ignore[bad-argument-type]
+              ema_coeff=0.1,
+          )
+
+    for bad_init in (-1.0, float('nan')):
+      with self.subTest(fixed_bound_with_bad_initial_bound=bad_init):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'Invalid initial_bound=.*expected finite float > 0\.0\.',
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              fixed_bound=2.5, initial_bound=bad_init
+          )
+
+    with self.assertRaisesRegex(
+        ValueError, 'start_step > 0 cannot be combined with fixed_bound'
+    ):
+      quantization_hparams.ActQuantizationStatsConfig(
+          fixed_bound=2.5, start_step=1
+      )
+
+    for make_cfg, field_name in (
+        (
+            lambda: quantization_hparams.ActQuantizationStatsConfig(
+                fixed_bound=2.5, ema_coeff=0.1
+            ),
+            'ema_coeff=0.1',
+        ),
+        (
+            lambda: quantization_hparams.ActQuantizationStatsConfig(
+                fixed_bound=2.5, use_cumulative_moving_average=True
+            ),
+            'use_cumulative_moving_average=True',
+        ),
+        (
+            lambda: quantization_hparams.ActQuantizationStatsConfig(
+                fixed_bound=2.5, ema_update_interval=2
+            ),
+            'ema_update_interval=2',
+        ),
+        (
+            lambda: quantization_hparams.ActQuantizationStatsConfig(
+                fixed_bound=2.5, mask_stats_threshold=0.1
+            ),
+            'mask_stats_threshold=0.1',
+        ),
+        (
+            lambda: quantization_hparams.ActQuantizationStatsConfig(
+                fixed_bound=2.5, only_update_if_greater=True
+            ),
+            'only_update_if_greater=True',
+        ),
+    ):
+      with self.subTest(fixed_bound_conflict=field_name):
+        with self.assertRaisesRegex(
+            ValueError,
+            'EMA-update fields cannot be combined with fixed_bound.*'
+            f'{field_name}',
+        ):
+          make_cfg()
+
+  def test_threshold_epsilon_and_flag_validation(self):
+    valid = quantization_hparams.ActQuantizationStatsConfig(
+        ema_coeff=0.1,
+        mask_stats_threshold=0.0,
+        scale_epsilon=0.0,
+        only_update_if_greater=True,
+    )
+    self.assertTrue(valid.only_update_if_greater)
+
+    for bad_threshold in (
+        -0.1,
+        True,
+        False,
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+    ):
+      with self.subTest(mask_stats_threshold=bad_threshold):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'Invalid mask_stats_threshold=.*expected finite float >= 0\.0\.',
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              ema_coeff=0.1,
+              mask_stats_threshold=bad_threshold,  # pyrefly: ignore[bad-argument-type]
+          )
+
+    for bad_eps in (
+        -1e-8,
+        True,
+        False,
+        float('nan'),
+        float('inf'),
+        float('-inf'),
+    ):
+      with self.subTest(scale_epsilon=bad_eps):
+        with self.assertRaisesRegex(
+            ValueError,
+            r'Invalid scale_epsilon=.*expected finite float >= 0\.0\.',
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              ema_coeff=0.1,
+              scale_epsilon=bad_eps,  # pyrefly: ignore[bad-argument-type]
+          )
+
+    for bad_flag in (1, 0, 'true', None):
+      with self.subTest(only_update_if_greater=bad_flag):
+        with self.assertRaisesRegex(
+            ValueError, 'only_update_if_greater must be bool'
+        ):
+          quantization_hparams.ActQuantizationStatsConfig(
+              ema_coeff=0.1,
+              only_update_if_greater=bad_flag,  # pyrefly: ignore[bad-argument-type]
+          )
+
+    # Config is frozen; post-construction mutation raises FrozenInstanceError,
+    # while dataclasses.replace re-runs __post_init__ validation.
+    with self.assertRaises(dataclasses.FrozenInstanceError):
+      setattr(valid, 'scale_epsilon', -1.0)
+    replaced = dataclasses.replace(valid, scale_epsilon=1e-6)
+    self.assertEqual(replaced.scale_epsilon, 1e-6)
+    replaced_cma = dataclasses.replace(
+        valid, ema_coeff=None, use_cumulative_moving_average=True
+    )
+    self.assertTrue(replaced_cma.use_cumulative_moving_average)
+    with self.assertRaisesRegex(
+        ValueError, r'Invalid scale_epsilon=.*expected finite float >= 0\.0\.'
+    ):
+      dataclasses.replace(valid, scale_epsilon=-1.0)
+    with self.assertRaisesRegex(
+        ValueError, 'Exactly one bound strategy must be configured'
+    ):
+      dataclasses.replace(valid, ema_coeff=None)
 
 
 class QuantizationVNTest(test_utils.TestCase):

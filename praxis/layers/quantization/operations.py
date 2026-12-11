@@ -179,7 +179,12 @@ def get_min_max(
     return -1 * 2 ** (bits - 1), 2 ** (bits - 1) - 1
 
 
-def compute_offset(eqn_normalized: str, x: JTensor, zp: JTensor) -> JTensor:
+def compute_offset(
+    eqn_normalized: str,
+    x: JTensor,
+    zp: JTensor,
+    precision: lax.PrecisionLike = None,
+) -> JTensor:
   """Computes offset: product of activation x with zero point of weight.
 
   Args:
@@ -187,6 +192,7 @@ def compute_offset(eqn_normalized: str, x: JTensor, zp: JTensor) -> JTensor:
       should not contain any '...'.
     x: Not quantized activation.
     zp: Not quantized zero point of weight.
+    precision: Optional JAX precision for the offset einsum.
 
   Returns:
     Offset tensor.
@@ -205,7 +211,7 @@ def compute_offset(eqn_normalized: str, x: JTensor, zp: JTensor) -> JTensor:
   lhs, rhs = ins.split(',')
   rhs_out_dims = ''.join([c for c in out if c in rhs])
   offset_eqn = lhs + ',' + rhs_out_dims + '->' + out
-  offset = jnp.einsum(offset_eqn, x, zp)
+  offset = jnp.einsum(offset_eqn, x, zp, precision=precision)
   return offset
 
 
@@ -1271,8 +1277,32 @@ def aqt_einsum(
       as '...y,z->...z'
 
   Returns:
-    An array containing the result with the same dtype as 'lhs' and 'rhs'.
+    An array containing the result cast to `jnp.result_type(lhs.dtype,
+    rhs.dtype)`. Each `bfloat16`/`float16` operand whose quantizer has
+    precision > 8 is promoted to `float32` before quantization, and when either
+    quantizer has precision > 8 all einsums run with `lax.Precision.HIGHEST`
+    before casting back.
   """
+  out_dtype = jnp.result_type(lhs.dtype, rhs.dtype)
+  lhs_precision = getattr(lhs_quantizer, 'precision', None)
+  rhs_precision = getattr(rhs_quantizer, 'precision', None)
+  high_precision_quant = (lhs_precision is not None and lhs_precision > 8) or (
+      rhs_precision is not None and rhs_precision > 8
+  )
+  einsum_precision = lax.Precision.HIGHEST if high_precision_quant else None
+
+  def _maybe_promote_to_fp32(x: JTensor, precision: int | None) -> JTensor:
+    if (
+        precision is not None
+        and precision > 8
+        and x.dtype in (jnp.bfloat16, jnp.float16)
+    ):
+      return x.astype(jnp.float32)
+    return x
+
+  lhs = _maybe_promote_to_fp32(lhs, lhs_precision)
+  rhs = _maybe_promote_to_fp32(rhs, rhs_precision)
+
   input_str, output_str, _ = einsum_parser.parse_einsum_input((eqn, lhs, rhs))
   eqn_normalized = input_str + '->' + output_str
   dimension_numbers, _ = utils.einsum_eqn_to_dimension_numbers(eqn_normalized)
@@ -1305,7 +1335,7 @@ def aqt_einsum(
         rhs, rhs_scale, rhs_contract_dims, rhs_zp
     )
     deq_rhs = jnp.reshape(deq_rhs, input_shape)
-    ret = jnp.einsum(eqn, lhs, deq_rhs)
+    ret = jnp.einsum(eqn, lhs, deq_rhs, precision=einsum_precision)
   else:
     if scale_eqn is not None or zp_eqn is not None:
       if lhs_quantizer.precision is not None:
@@ -1324,12 +1354,14 @@ def aqt_einsum(
       rhs, rhs_scale, rhs_zp = rhs_quantizer.quantize(
           rhs, rhs_contract_dims, squeeze_scale=False, quantized_dtype=rhs.dtype
       )
-      out_scale = jnp.einsum(eqn, lhs_scale, rhs_scale)
+      out_scale = jnp.einsum(
+          eqn, lhs_scale, rhs_scale, precision=einsum_precision
+      )
 
-    ret = jnp.einsum(eqn, lhs, rhs)
+    ret = jnp.einsum(eqn, lhs, rhs, precision=einsum_precision)
 
     if scale_eqn is not None:
-      ret = jnp.einsum(scale_eqn, ret, out_scale)
+      ret = jnp.einsum(scale_eqn, ret, out_scale, precision=einsum_precision)
     else:
       ret = jnp.multiply(ret, out_scale)
 
@@ -1343,12 +1375,17 @@ def aqt_einsum(
             'is not supported yet.'
         )
       if zp_eqn is not None:
-        offset = jnp.einsum(zp_eqn, lhs, rhs_zp)
+        offset = jnp.einsum(zp_eqn, lhs, rhs_zp, precision=einsum_precision)
       else:
-        offset = compute_offset(eqn_normalized, lhs, jnp.squeeze(rhs_zp))
+        offset = compute_offset(
+            eqn_normalized,
+            lhs,
+            jnp.squeeze(rhs_zp),
+            precision=einsum_precision,
+        )
       ret = ret - offset
 
-  return ret
+  return ret.astype(out_dtype)
 
 
 def fakequant_vn(

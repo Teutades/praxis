@@ -17,6 +17,7 @@
 
 import dataclasses
 import enum
+import math
 
 import jax.numpy as jnp
 from praxis import base_layer
@@ -87,6 +88,162 @@ class TransformerLayer(str, enum.Enum):
   EMBEDDING_NGRAMMER = 'embedding_ngrammer'
 
 
+@dataclasses.dataclass(frozen=True)
+class ActQuantizationStatsConfig:
+  """Configuration for static activation quantization (EMA absmax).
+
+  Exactly one bound strategy must be selected explicitly:
+    - Exponential moving average (recommended for QAT): set `ema_coeff` in
+      `(0, 1]` (e.g. `0.01`).
+    - Cumulative moving average (intended for PTQ/calibration): set
+      `use_cumulative_moving_average=True` to use
+      `1 / (floor(step / ema_update_interval) + 1)`.
+    - Fixed bound: set `fixed_bound > 0`.
+
+  Attributes:
+    initial_bound: Initial absmax bound (> 0).
+    ema_coeff: Optional EMA decay coefficient in (0, 1] for exponential moving
+      average updates (tracked in float32). Mutually exclusive with
+      `fixed_bound` and `use_cumulative_moving_average=True`.
+    use_cumulative_moving_average: Explicit opt-in to cumulative `1 / (floor(
+      step / ema_update_interval) + 1)` averaging (tracked in float32). Mutually
+      exclusive with `ema_coeff` and `fixed_bound`.
+    ema_update_interval: Interval (in training steps, >= 1) between EMA updates.
+    fixed_bound: Optional positive fixed bound. When set, bounds are not updated
+      during training and EMA/update fields (`start_step`, `ema_coeff`,
+      `use_cumulative_moving_average`, `ema_update_interval`,
+      `mask_stats_threshold`, `only_update_if_greater`) must remain at their
+      defaults.
+    mask_stats_threshold: Threshold (>= 0.0) for masking small-magnitude entries
+      (`jnp.abs(x) > mask_stats_threshold`) when computing batch absmax.
+    start_step: Step count (>= 0) after which activation quantization is enabled
+      (`step > start_step` when `start_step > 0`; always active when 0).
+      Statistics continue to warm up during steps `<= start_step`.
+    scale_epsilon: Non-negative epsilon added to scale (`bounds / max_val +
+      eps`) to prevent division by zero.
+    only_update_if_greater: If True, only update tracked bound when the new EMA
+      value exceeds the current bound.
+  """
+
+  initial_bound: float = 1.0
+  ema_coeff: float | None = None
+  use_cumulative_moving_average: bool = False
+  ema_update_interval: int = 1
+  fixed_bound: float | None = None
+  mask_stats_threshold: float = 0.0
+  start_step: int = 0
+  scale_epsilon: float = 1e-8
+  only_update_if_greater: bool = False
+
+  def __post_init__(self) -> None:
+    """Validates configuration fields on construction."""
+    _validate_finite_float(
+        'initial_bound', self.initial_bound, min_val=0.0, min_inclusive=False
+    )
+    if self.ema_coeff is not None:
+      _validate_finite_float(
+          'ema_coeff',
+          self.ema_coeff,
+          min_val=0.0,
+          max_val=1.0,
+          min_inclusive=False,
+      )
+    for name, val in (
+        ('use_cumulative_moving_average', self.use_cumulative_moving_average),
+        ('only_update_if_greater', self.only_update_if_greater),
+    ):
+      if not isinstance(val, bool):
+        raise ValueError(f'{name} must be bool, got {val!r}.')
+    for name, val, min_int in (
+        ('ema_update_interval', self.ema_update_interval, 1),
+        ('start_step', self.start_step, 0),
+    ):
+      if isinstance(val, bool) or not isinstance(val, int) or val < min_int:
+        raise ValueError(f'{name} must be an int >= {min_int}, got {val!r}.')
+    _validate_finite_float(
+        'mask_stats_threshold', self.mask_stats_threshold, min_val=0.0
+    )
+    _validate_finite_float('scale_epsilon', self.scale_epsilon, min_val=0.0)
+    self._validate_bound_strategy()
+
+  def _validate_bound_strategy(self) -> None:
+    if self.fixed_bound is not None:
+      _validate_finite_float(
+          'fixed_bound', self.fixed_bound, min_val=0.0, min_inclusive=False
+      )
+      self._validate_fixed_bound_conflicts()
+      return
+    if self.ema_coeff is not None and self.use_cumulative_moving_average:
+      raise ValueError(
+          'ema_coeff cannot be combined with '
+          f'use_cumulative_moving_average=True (got {self.ema_coeff=}, '
+          f'{self.use_cumulative_moving_average=}).'
+      )
+    if self.ema_coeff is None and not self.use_cumulative_moving_average:
+      raise ValueError(
+          'Exactly one bound strategy must be configured: set ema_coeff in '
+          '(0, 1], fixed_bound > 0, or use_cumulative_moving_average=True '
+          f'(got {self.ema_coeff=}, {self.fixed_bound=}, '
+          f'{self.use_cumulative_moving_average=}).'
+      )
+
+  def _validate_fixed_bound_conflicts(self) -> None:
+    if self.start_step > 0:
+      raise ValueError(
+          'start_step > 0 cannot be combined with fixed_bound; fixed_bound '
+          f'disables step tracking (got {self.fixed_bound=}, '
+          f'{self.start_step=}).'
+      )
+    conflicting = []
+    if self.ema_coeff is not None:
+      conflicting.append(f'ema_coeff={self.ema_coeff!r}')
+    if self.use_cumulative_moving_average:
+      conflicting.append(
+          f'use_cumulative_moving_average={self.use_cumulative_moving_average!r}'
+      )
+    if self.ema_update_interval != 1:
+      conflicting.append(f'ema_update_interval={self.ema_update_interval!r}')
+    if self.mask_stats_threshold != 0.0:
+      conflicting.append(f'mask_stats_threshold={self.mask_stats_threshold!r}')
+    if self.only_update_if_greater:
+      conflicting.append(
+          f'only_update_if_greater={self.only_update_if_greater!r}'
+      )
+    if conflicting:
+      raise ValueError(
+          'EMA-update fields cannot be combined with fixed_bound; '
+          f'fixed_bound disables bound updates (got {self.fixed_bound=}, '
+          + ', '.join(conflicting)
+          + ').'
+      )
+
+
+def _validate_finite_float(
+    name: str,
+    value: float,
+    *,
+    min_val: float,
+    max_val: float | None = None,
+    min_inclusive: bool = True,
+) -> None:
+  if (
+      isinstance(value, bool)
+      or not isinstance(value, (int, float))
+      or not math.isfinite(value)
+      or ((value < min_val) if min_inclusive else (value <= min_val))
+      or (max_val is not None and value > max_val)
+  ):
+    op = '>=' if min_inclusive else '>'
+    bounds = (
+        f'in {"[" if min_inclusive else "("}{min_val}, {max_val}]'
+        if max_val is not None
+        else f'{op} {min_val}'
+    )
+    raise ValueError(
+        f'Invalid {name}={value!r}; expected finite float {bounds}.'
+    )
+
+
 @dataclasses.dataclass
 class ActQuantizationParams:
   """Parameters for activation quantization.
@@ -107,11 +264,11 @@ class ActQuantizationParams:
   override_quantizer_cls: Class to override default `TensorQuantizer`
     implementation.
   """
+
   precision: int = 8
   unsigned_int_bounds: bool = False
   clipping_coeff: float = 1.0
-  # TODO(jihwanlee): Define stats config for static quantization
-  stats_config = None
+  stats_config: ActQuantizationStatsConfig | None = None
   stop_scale_gradient: bool = False
   fp16: bool = False
   per_channel: bool = True
