@@ -188,11 +188,20 @@ def _unreplicate(x):
         x.sharding, jax.sharding.SingleDeviceSharding
     ):
       return x
-    if len(jax.local_devices()) == 1:
-      return x[0]
-    if x.sharding.is_fully_replicated:
-      return x.addressable_shards[0].data
+    # On a 1-device mesh, NamedSharding.is_fully_replicated is always True,
+    # even for pmap outputs whose leading replica axis is sharded via spec[0].
+    is_single_device_pmap = (
+        isinstance(x.sharding, jax.sharding.NamedSharding)
+        and len(x.sharding.device_set) == 1
+        and bool(x.sharding.spec.partitions)
+        and x.sharding.spec.partitions[0] is not None
+    )
+    # Read the local shard directly instead of indexing x[0]. In multi-process
+    # runs with one local device per process, x[0] launches a cross-device op
+    # that can race with training when called from async summary threads.
     shard_data = x.addressable_shards[0].data
+    if x.sharding.is_fully_replicated and not is_single_device_pmap:
+      return shard_data
     # For pmap outputs, each shard has shape (1, batch, ...) and we squeeze
     # to get (batch, ...). However, this function may also be called on
     # batch-sharded SPMD arrays where shard_data.shape[0] > 1, in which case

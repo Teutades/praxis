@@ -19,6 +19,7 @@ import collections
 import re
 import time
 from typing import Any, List
+from unittest import mock
 
 from absl.testing import absltest
 from absl.testing import parameterized
@@ -564,6 +565,60 @@ class PyUtilsTest(test_utils.TestCase):
         self.assertArraysEqual(el, al)
       else:
         self.assertEqual(el, al)
+
+  @parameterized.named_parameters(
+      ('pmap_axis0', ('x',), [[1, 2]], [1, 2]),
+      ('sharded_batch_gt1', ('x',), [[1, 2], [3, 4]], [[1, 2], [3, 4]]),
+      ('replicated_unit_dim', (), [[1, 2]], [[1, 2]]),
+      ('replicated_batch_gt1', (), [[1, 2], [3, 4]], [[1, 2], [3, 4]]),
+  )
+  def test_maybe_unreplicate_single_device_named_sharding(
+      self,
+      spec_axes: tuple[str, ...],
+      values: list[list[int]],
+      expected: list[int] | list[list[int]],
+  ):
+    mesh = jax.sharding.Mesh(np.array(jax.local_devices()[:1]), ('x',))
+    sharding = jax.sharding.NamedSharding(
+        mesh, jax.sharding.PartitionSpec(*spec_axes)
+    )
+    arr = jax.device_put(jnp.array(values), sharding)
+    actual = py_utils.maybe_unreplicate_for_first_shard(arr)
+    self.assertArraysEqual(actual, jnp.array(expected))
+    # Repeated unreplication must be idempotent.
+    self.assertArraysEqual(
+        py_utils.maybe_unreplicate_for_first_shard(actual), jnp.array(expected)
+    )
+
+  @parameterized.named_parameters(
+      ('fully_replicated', True, [[1, 2]], [[1, 2]]),
+      ('sharded_squeeze_dim0', False, [[1, 2]], [1, 2]),
+      ('sharded_batch_gt1', False, [[1, 2], [3, 4]], [[1, 2], [3, 4]]),
+  )
+  def test_maybe_unreplicate_multi_device_with_one_local_device(
+      self,
+      is_fully_replicated: bool,
+      shard_values: list[list[int]],
+      expected: list[int] | list[list[int]],
+  ):
+    shard_data = jnp.array(shard_values)
+    arr = mock.MagicMock(spec=jax.Array)
+    arr.ndim = shard_data.ndim
+    arr.sharding = mock.MagicMock(
+        spec=jax.sharding.Sharding,
+        device_set={
+            mock.MagicMock(spec=jax.Device),
+            mock.MagicMock(spec=jax.Device),
+        },
+        is_fully_replicated=is_fully_replicated,
+    )
+    arr.addressable_shards = [mock.MagicMock(data=shard_data)]
+    with mock.patch.object(
+        jax, 'local_devices', return_value=jax.local_devices()[:1]
+    ):
+      actual = py_utils.maybe_unreplicate_for_first_shard(arr)
+    arr.__getitem__.assert_not_called()
+    self.assertArraysEqual(actual, jnp.array(expected))
 
 
 if __name__ == '__main__':
