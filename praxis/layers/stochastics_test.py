@@ -25,6 +25,7 @@ from praxis import test_utils
 from praxis.layers import stochastics
 
 jax.config.update('jax_threefry_partitionable', False)
+jax.config.update('jax_legacy_random_uniform', True)
 
 instantiate = base_layer.instantiate
 
